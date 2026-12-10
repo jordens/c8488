@@ -1,77 +1,40 @@
 use chrono::prelude::*;
-use log::{debug, warn};
 use std::fs::File;
 use std::io::prelude::*;
-use std::str;
-use thiserror::Error;
 
-#[derive(Error, Debug)]
-enum MessageError {
-    #[error("Invalid buffer size")]
-    Buffer,
-    #[error("Invalid buffer data")]
-    Format,
-    #[error("String conversion")]
-    Utf8Error(#[from] std::str::Utf8Error),
-    #[error("Message was complete")]
-    Complete,
-}
-
+/// Assemble only the station's human-readable SI reports (type 0xfe).
 #[derive(Default)]
 struct Message {
     data: String,
-    typ: u8,
-    length: u8,
-    current: u8,
+    parts: u8,
+    index: u8,
 }
 
 impl Message {
-    pub fn complete(&self) -> bool {
-        self.typ != 0 && self.current == self.length
-    }
-
-    pub fn finish(self) -> (u8, String) {
-        (self.typ, self.data)
-    }
-
-    pub fn push(&mut self, buf: &[u8]) -> Result<(), MessageError> {
-        if buf.len() != 64 {
-            return Err(MessageError::Buffer);
+    fn push(&mut self, frame: &[u8]) -> Option<String> {
+        if frame.len() != 64 || frame[0] != 0xfe || frame[63] != 0xfd {
+            return None;
         }
-        let msg_type = buf[0];
-        let _history_length = u16::from_be_bytes(buf[1..3].try_into().unwrap());
-        let _history_index = u16::from_be_bytes(buf[3..5].try_into().unwrap());
-        let msg_length = buf[5] >> 4;
-        let msg_index = buf[5] & 0xf;
-        let payload_length = buf[6] as usize;
-        let payload = &buf[7..61][..payload_length];
-        let _crc = u16::from_be_bytes(buf[61..63].try_into().unwrap());
-        let end = buf[63];
-        if self.typ == 0 {
-            self.typ = msg_type;
-            self.length = msg_length;
+        let parts = frame[5] >> 4;
+        let index = frame[5] & 15;
+        if index == 1 {
+            self.data.clear();
+            self.index = 0;
+            self.parts = parts;
         }
-        if self.current >= self.length {
-            Err(MessageError::Complete)
-        } else if (self.typ, self.length, self.current + 1, 0xfd)
-            != (msg_type, msg_length, msg_index, end)
-        {
-            Err(MessageError::Format)
-        } else {
-            let payload = str::from_utf8(payload)?;
-            debug!("payload: {payload}");
-            self.data.push_str(payload);
-            self.current += 1;
-            Ok(())
+        if index != self.index + 1 || parts != self.parts || index > parts {
+            self.parts = 0;
+            return None;
         }
+        let payload = frame[7..61].get(..usize::from(frame[6]))?;
+        self.data.push_str(std::str::from_utf8(payload).ok()?);
+        self.index = index;
+        (index == parts).then(|| std::mem::take(&mut self.data))
     }
 }
 
-fn idb(msg: &str, station: &str) -> String {
-    let mut s = String::new();
-    s.push_str("weather,station=");
-    s.push_str(station);
-    s.push(' ');
+fn idb(msg: &str, station: &str) -> Option<String> {
+    let mut s = format!("weather,station={station} ");
     for (value, key) in msg.split(' ').zip([
         "channel",
         "_date",
@@ -120,15 +83,10 @@ fn idb(msg: &str, station: &str) -> String {
         }
         s.push(',');
     }
-    s.pop();
-    s
+    (s.pop() == Some(',')).then_some(s)
 }
 
 fn main() -> anyhow::Result<()> {
-    #[cfg(debug_assertions)]
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("c8488=warn"))
-        .init();
-
     let mut args = pico_args::Arguments::from_env();
     let mut dev = File::options().read(true).write(true).open(
         args.opt_value_from_str("--device")?
@@ -170,41 +128,46 @@ fn main() -> anyhow::Result<()> {
     let mut i = 0;
     loop {
         let len = dev.read(&mut buf)?;
-        debug!("frame: {:X?}", &buf[..len]);
-        if match msg.push(&buf[..len]) {
-            Err(MessageError::Complete) => true,
-            Err(MessageError::Buffer) => Err(MessageError::Buffer)?,
-            Err(err) => {
-                warn!("assembler error `{err:?}`, resetting");
-                true
+        if len == 0 {
+            anyhow::bail!("weather station disconnected");
+        }
+        let Some(body) = msg.push(&buf[..len]) else {
+            continue;
+        };
+        if i > 0 {
+            i -= 1;
+            continue;
+        }
+        i = every;
+        if let Some(line) = idb(&body, &station) {
+            println!("{line}");
+            if let Some(target) = target {
+                socket.send_to(line.as_bytes(), target)?;
             }
-            Ok(_) => false,
-        } {
-            msg = Message::default();
         }
-        if msg.complete() {
-            let (typ, body) = msg.finish();
-            msg = Message::default();
-            match typ {
-                // human-readable message, SI units
-                0xfe => {
-                    if i > 0 {
-                        i -= 1;
-                    } else {
-                        i = every;
-                        let s = idb(&body, &station);
-                        println!("{}", s);
-                        if let Some(t) = target.as_ref() {
-                            socket.send_to(s.as_bytes(), t)?;
-                        }
-                    }
-                }
-                // urlencode imperial units
-                // 0xfb => println!("{body}"),
-                // slash-separated rest-style, SI units
-                // 0xf1 => println!("{body}"),
-                _ => warn!("unknown message type {typ}: {body}"),
-            };
-        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_length_then_valid_report() {
+        let mut frame = [0; 64];
+        frame[0] = 0xfe;
+        frame[5] = 0x11;
+        frame[6] = 55;
+        frame[63] = 0xfd;
+        let mut message = Message::default();
+        assert!(message.push(&frame).is_none());
+        frame[6] = 1;
+        frame[7] = b'1';
+        let body = message.push(&frame).unwrap();
+        assert_eq!(
+            idb(&body, "test").as_deref(),
+            Some("weather,station=test channel=1")
+        );
+        assert!(idb("--", "test").is_none());
     }
 }
