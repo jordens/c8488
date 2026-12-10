@@ -94,7 +94,13 @@ fn main() -> anyhow::Result<()> {
     )?;
 
     let dt = if let Some(tz) = args.opt_value_from_str::<_, i32>("--timezone")? {
-        Utc::now().with_timezone(&FixedOffset::east_opt(tz * 3600).unwrap())
+        let offset = tz
+            .checked_mul(3600)
+            .and_then(FixedOffset::east_opt)
+            .ok_or_else(|| {
+                anyhow::anyhow!("--timezone must be a whole number of hours from -23 to 23")
+            })?;
+        Utc::now().with_timezone(&offset)
     } else {
         Local::now().into()
     };

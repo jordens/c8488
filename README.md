@@ -20,12 +20,15 @@ Original protocol deciphering work from [`weewx-ws6in1`](https://github.com/BobA
 * Uses `hidraw` kernel driver to access the weather station (load that module and ensure it binds the device, also ensure RW access to the respective `hidraw` character device node)
 * Does not need libusb or hidapi
 * Configures time and date so that rain quantity reset time is correct
-* Optionally exports reports receveived to influxdb line protocol and sends via UDP
+* Writes InfluxDB line protocol to stdout and optionally sends reports via UDP
 
-## Compile
+## Run
 
-E.g. for openwrt on mips architectures:
+Build with `cargo build --locked --release`. For example:
 
-* Install `cross`
-* Run `cross +nightly build --release --target mips-unknown-linux-musl -Z build-std=std,panic_abort -Z build-std-features=panic_immediate_abort`
-* Get a small-ish (~ 100 kB) binary
+```sh
+target/release/c8488 --device /dev/hidraw0 --station weather --target 127.0.0.1:8090
+```
+
+Starting the reader sets the station clock. By default it uses local time;
+`--timezone` selects a fixed UTC offset in whole hours.
