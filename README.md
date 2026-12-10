@@ -32,3 +32,7 @@ target/release/c8488 --device /dev/hidraw0 --station weather --target 127.0.0.1:
 
 Starting the reader sets the station clock. By default it uses local time;
 `--timezone` selects a fixed UTC offset in whole hours.
+
+`--verbose` prints raw HID packets and assembled reports to stderr, including
+the URL-encoded imperial (0xfb) and slash-separated SI (0xf1) formats.
+Only the human-readable SI report (0xfe) feeds the InfluxDB output.
